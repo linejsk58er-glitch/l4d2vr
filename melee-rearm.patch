@@ -1,8 +1,8 @@
 diff --git a/L4D2VR/config.txt b/L4D2VR/config.txt
-index ec45bc5..1909f36 100644
+index 1cb6de0..1bdc119 100644
 --- a/L4D2VR/config.txt
 +++ b/L4D2VR/config.txt
-@@ -494,6 +494,15 @@ MeleeSwingMinTipTravel=0.43
+@@ -503,6 +503,15 @@ MeleeSwingMinTipTravel=0.43
  MeleeSwingMinHandTravel=0.13
  // Hits pulse the controller at full strength (haptics_config.txt melee.hit); this also pulses when a swing starts.
  MeleeSwingStartHaptics=false
@@ -19,10 +19,23 @@ index ec45bc5..1909f36 100644
  LoadingFramePumpEnabled=true
  LoadingFramePumpStallMs=150
 diff --git a/L4D2VR/vr.h b/L4D2VR/vr.h
-index 1d666db..c590a70 100644
+index cf90a1e..2047279 100644
 --- a/L4D2VR/vr.h
 +++ b/L4D2VR/vr.h
-@@ -3512,6 +3512,11 @@ public:
+@@ -3669,6 +3669,12 @@ public:
+ 	std::atomic<uint64_t> m_GunBashGripBlockUntilMs{ 0u }; // physical weapon-grip squeeze/let go: no bash until then
+ 	std::atomic<uint32_t> m_PhysicalShoveSerial{ 0u }; // every motion shove / gun bash fired
+ 	std::atomic<bool> m_MeleeSwingActive{ false };
++	// Motion-only melee: one hit per attack press (a small motion is enough);
++	// a swing without the button shoves.
++	std::atomic<bool> m_MeleeTriggerHeld{ false };
++	bool m_MeleeTriggerWasHeld = false;
++	bool m_MeleeTriggerArmed = false;
++	std::chrono::steady_clock::time_point m_MeleeTriggerSwingUntil{};
+ 	std::atomic<uint32_t> m_MeleeSwingStartSerial{ 0u };
+ 	Vector m_MeleeSwingDirection{ 0.0f, 0.0f, 0.0f };
+ 	// Gesture samples are built in tracking space (see l4d2vr_gesture::TrackingFrame)
+@@ -3687,6 +3693,11 @@ public:
  	float m_MeleeSwingMinTipTravel = 0.43f;        // MeleeSwingMinTipTravel
  	float m_MeleeSwingMinHandleTravel = 0.13f;     // MeleeSwingMinHandTravel
  	bool m_MeleeSwingStartHaptics = false;         // MeleeSwingStartHaptics: pulse when a swing starts (hits always pulse)
@@ -35,10 +48,10 @@ index 1d666db..c590a70 100644
  	std::atomic<float> m_MeleeLagDeg{ 0.0f };      // current lag of the held melee weapon (main thread)
  	// Drawn-weapon lag record for the meleelag self-test. The reference is the
 diff --git a/L4D2VR/vr/vr_melee_motion.inl b/L4D2VR/vr/vr_melee_motion.inl
-index 2884ebf..81a96fb 100644
+index 3c98402..ac505c1 100644
 --- a/L4D2VR/vr/vr_melee_motion.inl
 +++ b/L4D2VR/vr/vr_melee_motion.inl
-@@ -98,6 +98,11 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+@@ -99,6 +99,11 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
              m_MeleeSwingMinHandleSpeedLong;
          swingParams.minTipTravel = m_MeleeSwingMinTipTravel;
          swingParams.minHandleTravel = m_MeleeSwingMinHandleTravel;
@@ -50,11 +63,95 @@ index 2884ebf..81a96fb 100644
          m_MeleeSwing.SetParams(swingParams);
      }
  
+@@ -248,7 +253,43 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+         handAngularDeg, m_HmdPosLocalPrev, toBodyD(m_HmdForward), toBodyD(m_HmdUp));
+ 
+     bool swingStarted = false;
+-    if (m_MeleeMotionSwingEligible)
++    bool swingShove = false;
++    Vector swingShoveDirection{};
++    const bool triggerHeld = m_MeleeTriggerHeld.load(std::memory_order_acquire);
++    const bool triggerPressed = triggerHeld && !m_MeleeTriggerWasHeld;
++    m_MeleeTriggerWasHeld = triggerHeld;
++    if (!triggerHeld || !m_MeleeMotionSwingEligible)
++        m_MeleeTriggerArmed = false;
++    else if (triggerPressed)
++        m_MeleeTriggerArmed = true;
++    if (m_MeleeMotionSwingEligible && m_MotionOnlyMeleeAndShove)
++    {
++        // The detector still runs: it measures the speeds, and its full swing is the shove.
++        const l4d2vr_gesture::SwingEvent swing = m_MeleeSwing.Update(sample);
++        bool active = now < m_MeleeTriggerSwingUntil;
++        // The gap lets the server see the previous swing end before the next starts.
++        if (m_MeleeTriggerArmed && !active && now >= m_MeleeTriggerSwingUntil + std::chrono::milliseconds(50) &&
++            (swing.tipSpeed >= 1.0f || swing.handleSpeed >= 0.5f))
++        {
++            m_MeleeTriggerArmed = false;
++            m_MeleeTriggerSwingUntil = now + std::chrono::milliseconds(350);
++            active = true;
++            swingStarted = true;
++            m_MeleeSwingDirection = toWorldD(swing.direction);
++            m_MeleeSwingStartSerial.fetch_add(1u, std::memory_order_acq_rel);
++            m_ViewmodelAnimSuppressUntilMs.store(GetTickCount64() + 900u, std::memory_order_release);
++            if (m_MeleeSwingStartHaptics)
++                TriggerMeleeSwingHaptics(false);
++            Game::logMsg("[VR][Melee] trigger swing: tip %.1f m/s hand %.1f m/s", swing.tipSpeed, swing.handleSpeed);
++        }
++        else if (swing.started && !triggerHeld && !active)
++        {
++            swingShove = true;
++            swingShoveDirection = toWorldD(swing.direction);
++        }
++        m_MeleeSwingActive.store(active, std::memory_order_release);
++    }
++    else if (m_MeleeMotionSwingEligible)
+     {
+         const l4d2vr_gesture::SwingEvent swing = m_MeleeSwing.Update(sample);
+         m_MeleeSwingActive.store(swing.swinging, std::memory_order_release);
+@@ -383,10 +424,15 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+         return;
+     bool shove = false;
+     Vector shoveDirection{};
+-    if (meleeActive && !swingStarted)
++    if (swingShove)
++    {
++        shove = true;
++        shoveDirection = swingShoveDirection;
++    }
++    else if (meleeActive && !swingStarted)
+     {
+         const l4d2vr_gesture::ThrustEvent thrust = m_MeleeThrust.Update(sample);
+-        if (thrust.fired)
++        if (thrust.fired && !triggerHeld)
+         {
+             shove = true;
+             shoveDirection = toWorldD(thrust.direction);
+@@ -482,7 +528,7 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+         if (m_MotionOnlyMeleeAndShove)
+             m_ViewmodelAnimSuppressUntilMs.store(GetTickCount64() + 800u, std::memory_order_release);
+         TriggerShoveHaptics(false);
+-        Game::logMsg("[VR][Melee] physical shove (%s)", meleeActive ? "thrust" : "gun bash");
++        Game::logMsg("[VR][Melee] physical shove (%s)", swingShove ? "swing" : meleeActive ? "thrust" : "gun bash");
+     }
+ }
+ 
+diff --git a/L4D2VR/vr/vr_process_input.inl b/L4D2VR/vr/vr_process_input.inl
+index e92f337..75a0e06 100644
+--- a/L4D2VR/vr/vr_process_input.inl
++++ b/L4D2VR/vr/vr_process_input.inl
+@@ -922,6 +922,7 @@ void VR::ProcessInput()
+         secondaryAttackActive = false;
+         secondaryAttackJustPressed = false;
+     }
++    m_MeleeTriggerHeld.store(motionOnlyMeleeTriggerBlock && primaryAttackDown, std::memory_order_release);
+     if (motionOnlyMeleeTriggerBlock)
+     {
+         primaryAttackDown = false;
 diff --git a/L4D2VR/vr/vr_viewmodel_config.inl b/L4D2VR/vr/vr_viewmodel_config.inl
-index aa36efd..6faf6e1 100644
+index 59bb8d4..cf09a02 100644
 --- a/L4D2VR/vr/vr_viewmodel_config.inl
 +++ b/L4D2VR/vr/vr_viewmodel_config.inl
-@@ -3410,6 +3410,12 @@ void VR::ParseConfigFileUnlocked()
+@@ -3364,6 +3364,12 @@ void VR::ParseConfigFileUnlocked()
      m_MeleeSwingMinTipTravel = std::clamp(getFloat("MeleeSwingMinTipTravel", 0.43f), 0.0f, 2.0f);
      m_MeleeSwingMinHandleTravel = std::clamp(getFloat("MeleeSwingMinHandTravel", 0.13f), 0.0f, 1.0f);
      m_MeleeSwingStartHaptics = getBool("MeleeSwingStartHaptics", false);
