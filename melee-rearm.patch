@@ -18,6 +18,21 @@ index 1cb6de0..1bdc119 100644
  // Keep the headset fed with frames during loading screens and chapter transitions.
  LoadingFramePumpEnabled=true
  LoadingFramePumpStallMs=150
+diff --git a/L4D2VR/hooks/hooks_combat_network.inl b/L4D2VR/hooks/hooks_combat_network.inl
+index 77662d0..f8e577a 100644
+--- a/L4D2VR/hooks/hooks_combat_network.inl
++++ b/L4D2VR/hooks/hooks_combat_network.inl
+@@ -2602,7 +2602,10 @@ float __fastcall Hooks::dProcessUsercmds(void* ecx, void* edx, edict_t* player,
+ 				if (gatePlayer.isNewSwing)
+ 				{
+ 					gatePlayer.isNewSwing = false;
++					// The listen host has no cooldown/burst limit; joined players keep it.
++					const bool hostPlayer = m_Game->m_EngineClient && index == m_Game->m_EngineClient->GetLocalPlayer();
+ 					const auto gate = meleeBlocked ? l4d2vr_server::MeleeSwingGate::Result::Cooldown
++						: hostPlayer ? l4d2vr_server::MeleeSwingGate::Result::Allowed
+ 						: gatePlayer.meleeSwingGate.TryStart(meleeNowMs, meleePolicy);
+ 					gatePlayer.meleeSwingAllowed = !meleeBlocked && gate == l4d2vr_server::MeleeSwingGate::Result::Allowed;
+ 					gatePlayer.meleeSwingStartMs = meleeNowMs;
 diff --git a/L4D2VR/vr.h b/L4D2VR/vr.h
 index cf90a1e..2047279 100644
 --- a/L4D2VR/vr.h
@@ -48,7 +63,7 @@ index cf90a1e..2047279 100644
  	std::atomic<float> m_MeleeLagDeg{ 0.0f };      // current lag of the held melee weapon (main thread)
  	// Drawn-weapon lag record for the meleelag self-test. The reference is the
 diff --git a/L4D2VR/vr/vr_melee_motion.inl b/L4D2VR/vr/vr_melee_motion.inl
-index 3c98402..ac505c1 100644
+index 3c98402..d03be34 100644
 --- a/L4D2VR/vr/vr_melee_motion.inl
 +++ b/L4D2VR/vr/vr_melee_motion.inl
 @@ -99,6 +99,11 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
@@ -63,7 +78,7 @@ index 3c98402..ac505c1 100644
          m_MeleeSwing.SetParams(swingParams);
      }
  
-@@ -248,7 +253,43 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+@@ -248,7 +253,49 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
          handAngularDeg, m_HmdPosLocalPrev, toBodyD(m_HmdForward), toBodyD(m_HmdUp));
  
      bool swingStarted = false;
@@ -82,6 +97,12 @@ index 3c98402..ac505c1 100644
 +        // The detector still runs: it measures the speeds, and its full swing is the shove.
 +        const l4d2vr_gesture::SwingEvent swing = m_MeleeSwing.Update(sample);
 +        bool active = now < m_MeleeTriggerSwingUntil;
++        // A new press cuts the current swing once it has had time to hit.
++        if (m_MeleeTriggerArmed && active && now >= m_MeleeTriggerSwingUntil - std::chrono::milliseconds(200))
++        {
++            m_MeleeTriggerSwingUntil = now;
++            active = false;
++        }
 +        // The gap lets the server see the previous swing end before the next starts.
 +        if (m_MeleeTriggerArmed && !active && now >= m_MeleeTriggerSwingUntil + std::chrono::milliseconds(50) &&
 +            (swing.tipSpeed >= 1.0f || swing.handleSpeed >= 0.5f))
@@ -108,7 +129,7 @@ index 3c98402..ac505c1 100644
      {
          const l4d2vr_gesture::SwingEvent swing = m_MeleeSwing.Update(sample);
          m_MeleeSwingActive.store(swing.swinging, std::memory_order_release);
-@@ -383,10 +424,15 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+@@ -383,10 +430,15 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
          return;
      bool shove = false;
      Vector shoveDirection{};
@@ -126,7 +147,7 @@ index 3c98402..ac505c1 100644
          {
              shove = true;
              shoveDirection = toWorldD(thrust.direction);
-@@ -482,7 +528,7 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
+@@ -482,7 +534,7 @@ void VR::UpdateMeleeMotion(C_BasePlayer* localPlayer)
          if (m_MotionOnlyMeleeAndShove)
              m_ViewmodelAnimSuppressUntilMs.store(GetTickCount64() + 800u, std::memory_order_release);
          TriggerShoveHaptics(false);
