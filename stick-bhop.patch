@@ -1,0 +1,166 @@
+diff --git a/L4D2VR/hooks/hooks_createmove.inl b/L4D2VR/hooks/hooks_createmove.inl
+index 8bb4930..8ff7be9 100644
+--- a/L4D2VR/hooks/hooks_createmove.inl
++++ b/L4D2VR/hooks/hooks_createmove.inl
+@@ -2014,6 +2014,72 @@ bool __fastcall Hooks::dCreateMove(void* ecx, void* edx, float flInputSampleTime
+                     impulseBefore & 0xff, static_cast<unsigned>(buttonsBefore) & l4d2vr_gameplay_mode::kProtocolButtonBits, hits);
+         }
+     }
++    // Bunny hop while the right stick is held forward: jump again on the first
++    // grounded command and air strafe along the current velocity. Inputs only,
++    // the view does not turn.
++    if (m_VR && cmd->command_number != 0)
++    {
++        static bool s_bhopWasAir = false;
++        static bool s_bhopSide = false;
++        static int s_bhopHops = 0;
++        static float s_bhopStart = 0.0f;
++        const bool bhop = m_VR->m_IsVREnabled && !m_VR->m_SuppressPlayerInput &&
++            m_VR->m_StickJumpDown && localPlayerForAutoActions &&
++            !IsClientAttachedToLadder(m_Game, localPlayerForAutoActions);
++        if (!bhop)
++        {
++            if (s_bhopHops > 0)
++                Game::logMsg("[VR][Bhop] end hops=%d", s_bhopHops);
++            s_bhopHops = 0;
++            s_bhopWasAir = false;
++        }
++        else
++        {
++            constexpr int kBhopJump = (1 << 1);
++            const Vector vel = localPlayerForAutoActions->m_vecVelocity;
++            const float speed = std::sqrt(vel.x * vel.x + vel.y * vel.y);
++            if (localPlayerForAutoActions->m_hGroundEntity != -1)
++            {
++                cmd->buttons |= kBhopJump;
++                if (s_bhopHops == 0)
++                    s_bhopStart = speed;
++                if (s_bhopHops == 0 || s_bhopWasAir)
++                {
++                    ++s_bhopHops;
++                    Game::logMsg("[VR][Bhop] hop=%d speed=%.0f start=%.0f", s_bhopHops, speed, s_bhopStart);
++                }
++                s_bhopWasAir = false;
++            }
++            else
++            {
++                s_bhopWasAir = true;
++                cmd->buttons &= ~kBhopJump;
++                // Only while moving: a standing jump keeps the player's own input.
++                if (speed > 50.0f)
++                {
++                    constexpr float kRad = 0.017453292519943295f;
++                    const float velYaw = std::atan2(vel.y, vel.x) / kRad;
++                    s_bhopSide = !s_bhopSide;
++                    float turn = s_bhopSide ? 90.0f : -90.0f;
++                    // Steer toward where the walk stick points by favouring that side.
++                    const float yaw = cmd->viewangles.y * kRad;
++                    const float wx = std::cos(yaw) * cmd->forwardmove + std::sin(yaw) * cmd->sidemove;
++                    const float wy = std::sin(yaw) * cmd->forwardmove - std::cos(yaw) * cmd->sidemove;
++                    if (std::fabs(wx) + std::fabs(wy) > 1.0f)
++                    {
++                        float diff = std::atan2(wy, wx) / kRad - velYaw;
++                        diff -= 360.0f * std::floor((diff + 180.0f) / 360.0f);
++                        if (std::fabs(diff) > 10.0f)
++                            turn = diff > 0.0f ? 90.0f : -90.0f;
++                    }
++                    const float rel = (velYaw + turn - cmd->viewangles.y) * kRad;
++                    cmd->forwardmove = std::cos(rel) * 450.0f;
++                    cmd->sidemove = -std::sin(rel) * 450.0f;
++                }
++            }
++        }
++    }
++
+ 	s_lastButtons = cmd->buttons;
+ 
+ 	return result;
+diff --git a/L4D2VR/vr/vr_process_input.inl b/L4D2VR/vr/vr_process_input.inl
+index 75a0e06..d9ea18f 100644
+--- a/L4D2VR/vr/vr_process_input.inl
++++ b/L4D2VR/vr/vr_process_input.inl
+@@ -261,8 +261,8 @@ void VR::ProcessInput()
+                 }
+             };
+ 
+-        // Right stick forward jumps and back crouches (hold); turning pauses while
+-        // the stick is pushed mostly forward or back.
++        // Right stick forward bunny hops (hold, CreateMove) and back toggles the
++        // flashlight; turning pauses only while the stick is pulled back.
+         {
+             const float sx = analogActionData.x, sy = analogActionData.y;
+             const bool vertical = std::fabs(sy) > std::fabs(sx) * 1.2f;
+@@ -279,7 +279,7 @@ void VR::ProcessInput()
+             m_StickJumpPressed = m_StickJumpDown && !wasJump;
+             m_StickCrouchPressed = m_StickCrouchDown && !wasCrouch;
+         }
+-        if (!m_TeleportTargetingActive && !m_StickJumpDown && !m_StickCrouchDown)
++        if (!m_TeleportTargetingActive && !m_StickCrouchDown)
+             applyTurnFromStick(analogActionData.x);
+ 
+ 
+@@ -691,26 +691,9 @@ void VR::ProcessInput()
+     bool crouchButtonDown = false;
+     bool crouchJustPressed = false;
+     bool crouchDataValid = getActionState(&m_ActionCrouch, crouchActionData, crouchButtonDown, crouchJustPressed);
+-    if (m_StickJumpDown || m_StickJumpPressed)
+-    {
+-        jumpDataValid = true;
+-        jumpButtonDown = true;
+-        jumpJustPressed = jumpJustPressed || m_StickJumpPressed;
+-    }
+-    if (m_StickCrouchToggle)
+-    {
+-        // Stick back toggles crouch; jumping stands up.
+-        if (m_StickCrouchPressed)
+-            m_CrouchToggleActive = !m_CrouchToggleActive;
+-        if (m_StickJumpPressed)
+-            m_CrouchToggleActive = false;
+-    }
+-    else if (m_StickCrouchDown || m_StickCrouchPressed)
+-    {
+-        crouchDataValid = true;
+-        crouchButtonDown = true;
+-        crouchJustPressed = crouchJustPressed || m_StickCrouchPressed;
+-    }
++    // Stick click jumps (Jump action) and stands up from the crouch toggle.
++    if (jumpJustPressed)
++        m_CrouchToggleActive = false;
+ 
+     vr::InputDigitalActionData_t resetActionData{};
+     [[maybe_unused]] bool resetButtonDown = false;
+@@ -2609,6 +2592,8 @@ void VR::ProcessInput()
+         m_DuckCmdOwned = false;
+     }
+ 
++    if (m_StickCrouchPressed)
++        IssueFlashlightToggle(true);
+     if (flashlightJustPressed)
+     {
+         // Crouch + flashlight votes yes (F1). The right stick's own crouch
+diff --git a/L4D2VR/vr_backend/openxr_input_profiles.h b/L4D2VR/vr_backend/openxr_input_profiles.h
+index 66af7fb..deafc43 100644
+--- a/L4D2VR/vr_backend/openxr_input_profiles.h
++++ b/L4D2VR/vr_backend/openxr_input_profiles.h
+@@ -340,7 +340,7 @@ namespace l4d2vr_openxr_input
+             Stick(p, Action::Walk, Hand::Left, "/input/thumbstick");
+             Bind(p, Action::ResetPosition, Hand::Left, "/input/thumbstick/click");
+             Stick(p, Action::Turn, Hand::Right, "/input/thumbstick");
+-            Bind(p, Action::Flashlight, Hand::Right, "/input/thumbstick/click");
++            Bind(p, Action::Jump, Hand::Right, "/input/thumbstick/click");
+             const bool analog = EndsWith(squeezeInput, "/value");
+             Bind(p, Action::OffHandGrip, Hand::Left, squeezeInput, analog ? kGrabValuePress : 0.0f, analog ? kGrabValueRelease : 0.0f);
+             Bind(p, Action::WeaponGrip, Hand::Right, squeezeInput, analog ? kGrabValuePress : 0.0f, analog ? kGrabValueRelease : 0.0f);
+diff --git a/L4D2VR/vr_options_menu.h b/L4D2VR/vr_options_menu.h
+index 1aa0a29..659674d 100644
+--- a/L4D2VR/vr_options_menu.h
++++ b/L4D2VR/vr_options_menu.h
+@@ -138,7 +138,7 @@ namespace l4d2vr_options_menu
+         { "VrOptionsMenuHoldSeconds", RowKind::Slider, "Hold pause to open", "How long to hold the pause button to open this menu (0 = off).", 0.0f, 5.0f, 0.1f, "0.8", nullptr, nullptr, false, " s" },
+         { nullptr, RowKind::Info, "Buttons", "Trigger: fire, pull the pin, menus. Grip: take, hold and holster items. Left stick: walk (click: recenter). Right stick: turn, jump and crouch. Bindings are built in per controller (docs/openxr.md)." },
+         { "GripToggle", RowKind::Toggle, "Toggle grips", "Pavlov: one squeeze takes an item, the next puts it away at its holster (away from a holster it stays in your hand). Off: hold the grip.", 0, 0, 0, "true" },
+-        { "StickJumpCrouch", RowKind::Toggle, "Jump and crouch on the stick", "Right stick up jumps, down crouches.", 0, 0, 0, "true" },
++        { "StickJumpCrouch", RowKind::Toggle, "Bunny hop and flashlight on the stick", "Right stick up bunny hops, down toggles the flashlight.", 0, 0, 0, "true" },
+         { "StickCrouchToggle", RowKind::Toggle, "Stick crouch toggles", "Stick down toggles crouching instead of holding it.", 0, 0, 0, "true", nullptr, "StickJumpCrouch" },
+         { "HolsterReleaseDrop", RowKind::Toggle, "Squeeze again to put away", "The hand that holds an item puts it back at its holster with its next squeeze. Nothing is ever dropped: away from a holster the item stays in your hand.", 0, 0, 0, "true" },
+         { "MotionOnlyMeleeAndShove", RowKind::Toggle, "Swing to melee and shove", "Melee and shoves only come from real swings.", 0, 0, 0, "true" },

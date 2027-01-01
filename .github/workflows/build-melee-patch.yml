@@ -33,6 +33,8 @@ jobs:
         run: |
           git apply --ignore-whitespace ../fork/melee-rearm.patch
           if ($LASTEXITCODE -ne 0) { throw 'Patch did not apply' }
+          git apply --ignore-whitespace ../fork/stick-bhop.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Stick patch did not apply' }
           git diff --stat
       - name: Build
         id: candidate
